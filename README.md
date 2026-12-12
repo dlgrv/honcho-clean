@@ -43,7 +43,17 @@ The helper reads `~/.honcho/config.json`. Check these fields in your existing co
 
 Use the base URL of your trusted Honcho v3 server. Remote servers require HTTPS. If present, `apiKey` is sent as a bearer token. Set `"apiKey": "${HONCHO_API_KEY}"` to use the environment instead of storing the token in JSON. On macOS, if the variable is absent, the helper checks `launchctl getenv HONCHO_API_KEY`. Never commit your configuration.
 
-## What changed in v0.3.0
+## What's new in v0.4.0
+
+- **Bounded reviews.** `/honcho-clean recheck R --limit 500` queues up to 500 randomly selected R records without replacement. Resume keeps this selection. A new run draws a new sample.
+- **Fewer positional mistakes.** `resume --compact` shows stable, one-based snapshot references. `decide BATCH 7:preference 9:uncertain` handles a batch with two manual decisions and any number of flagged rows. Order does not matter. Missing, repeated, protected or foreign references reject the whole batch. Flagged rows get S automatically at commit. The old `save` syntax still works.
+- **Less exposure.** Previews suppress the entire text of flagged rows and previous S decisions. New English and Russian checks cover common bank balances, currency amounts and crypto holdings. An S is a precaution, not proof. Rules can miss secrets or hide benign records. Only use a trusted model.
+- **Compare before deciding.** `/honcho-clean related 7` scans the local snapshot and returns up to ten visible matches, without changing labels. It separates exact same-scope matches from identical text in another scope and similar wording (at least three shared words and Jaccard overlap of 0.65 or more on case-folded word sets). This is lexical, not semantic: a negation can reverse the meaning. Only exact matches with a retained original qualify as duplicates. Planning and applying recheck that the original is still present and matches.
+- **Correct one decision.** `/honcho-clean reopen 7` queues one reference on a completed snapshot. Verify the snapshot first: numbers are local to it. The old decision remains until commit. A previously sensitive row without current flags stays hidden and can only remain S or move to R for a later review. Moving it to R makes its text eligible for future previews; require explicit approval first.
+
+No new dependency or schema migration from v0.3. Replace the helper and skill instructions together. Fetch a fresh batch after upgrading. Existing labels and queues are preserved; stronger checks do not automatically relabel old records. Never run two writers on the same snapshot.
+
+## Compatibility with v0.3.0
 
 The helper masks common tokens, contact details and addresses before returning previews. Some credential and financial patterns hide the entire text. Flagged records require **S** (potentially sensitive), separate from **R** (uncertain). Masking is heuristic: false positives and missed secrets are possible. It does not encrypt or rewrite the original snapshot. Do not send previews to an untrusted model.
 

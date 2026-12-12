@@ -201,6 +201,9 @@ class Test(unittest.TestCase):
             self.assertEqual(run("report")["items"][0]["reason"], "duplicate")
             self.assertEqual(run("progress")["pending"], 0)
             run("save", check["batch"], "D", "duplicate", ok=False)
+            rows[0]["content"] = "different retained source"
+            run("plan", "x50", ok=False)
+            rows[0]["content"] = "same"
             token = run("plan", "x50")["code"]
             self.assertIn("Invalid code", run("apply", "bad", "x50", ok=False))
             rows[-1]["content"] = "changed"

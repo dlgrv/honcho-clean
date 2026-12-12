@@ -124,12 +124,18 @@ REASONS = {
         "broken",
     },
 }
+LABEL = {reason: v for v, reasons in REASONS.items() for reason in reasons}
+CURRENCY = r"(?:usd[tc]?|eur|rub|gbp|cny|btc|eth|sol|xmr|bnb|ton|bitcoins?|ether|ethereum|биткоин\w*|руб(?:л\w*)?|доллар\w*|евро|dollars?|euros?)"
 HIDE = {
     "credentials": re.compile(
         r"(?i)\b(?:access details|login details|credentials?|passwords?|pass\s*phrase|api[ _-]?key|private key|secret|данные доступа|парол\w*|токен\w*|ключ\w* доступа)\b|(?:login|token|secret|key|логин)\s*[:=]|(?<![./\w-])[\w.-]+/[^/\s]+(?!\w)"
     ),
     "financial": re.compile(
-        r"(?i)\b(?:owes?|owed|debts?|loans?|borrowed|lent|mortgage|долг\w*|займ\w*|кредит\w*|задолж\w*)\b|[$€₽]\s*\d"
+        r"(?i)\b(?:owes?|owed|debts?|loans?|borrowed|lent|mortgage|долг(?!осроч)\w*|займ\w*|кредит\w*|задолж\w*|"
+        r"bank (?:account|balance)|account balance|crypto (?:holdings|assets|wallet)|крипто(?:кошел|актив)\w*|"
+        r"на сч[её]т[еу]|остаток на карте|банковск\w* сч[её]т\w*)\b|"
+        r"\b(?:balance|salary|savings|holdings|wallet|баланс[аеуы]?|остаток|зарплат\w*|кошел[её]\w*)\b\D{0,32}\d|"
+        rf"[$€₽£¥]\s*\d|\d\s*(?:[$€₽£¥]|{CURRENCY}\b)|\b{CURRENCY}\b\s*[:=]?\s*[-+]?\d"
     ),
 }
 MASK = {
@@ -160,13 +166,89 @@ def mask(text):
     return text, flags
 
 
-def preview(data):
+def preview(data, n, verdict):
     row = json.loads(data)
     content, flags = mask(row["content"])
-    item = {"id": row["id"], "content": content, "flags": flags}
+    if verdict == "S" or flags:
+        content = "[hidden]"
+    item = {"ref": n + 1, "id": row["id"], "content": content, "flags": flags}
+    if verdict == "S":
+        item["previous"] = "S"
     if "duplicate_of" in row:
         item["duplicate_of"] = row["duplicate_of"]
     return item
+
+
+def related(db, ref):
+    source = db.execute(
+        "select data,verdict from records where n=?", (ref - 1,)
+    ).fetchone()
+    require(source, "Unknown reference")
+    anchor = preview(source[0], ref - 1, source[1])
+    require(not anchor["flags"] and source[1] != "S", "Sensitive reference")
+    origin = json.loads(source[0])
+    words = set(re.findall(r"\w+", anchor["content"].casefold()))
+    matches = []
+    for n, data, v in db.execute(
+        "select n,data,verdict from records where n!=? and coalesce(verdict,'')!='S' order by n",
+        (ref - 1,),
+    ):
+        row = json.loads(data)
+        if row["content"] == origin["content"]:
+            same = all(
+                row[k] == origin[k] for k in ("observer_id", "session_id", "level")
+            )
+            kind, score = ("exact" if same else "independent"), 1.0
+        else:
+            other = set(re.findall(r"\w+", row["content"].casefold()))
+            common = len(words & other)
+            if common < 3:
+                continue
+            score = common / len(words | other)
+            if score < 0.65:
+                continue
+            kind = "similar"
+        item = preview(data, n, v)
+        if not item["flags"]:
+            matches.append(
+                {
+                    "ref": n + 1,
+                    "match": kind,
+                    "score": round(score, 3),
+                    "verdict": v,
+                    "content": item["content"],
+                }
+            )
+    matches.sort(key=lambda m: (m["match"] != "exact", -m["score"]))
+    return {
+        "anchor": anchor,
+        "matches": matches[:10],
+        "omitted": max(0, len(matches) - 10),
+    }
+
+
+def decisions(args, items):
+    if args.command == "save":
+        labels = "".join(args.labels.split())
+        reasons = args.reasons.split()
+        require(
+            len(labels) == len(reasons) == len(items),
+            "Expected one label and reason per record",
+        )
+        return list(zip(labels, reasons))
+    by_ref = {str(item["ref"]): "sensitive" for item in items if item["flags"]}
+    for entry in args.entries:
+        ref, _, reason = entry.partition(":")
+        require(
+            ref not in by_ref and reason in LABEL,
+            "Repeated or protected reference, or invalid reason",
+        )
+        by_ref[ref] = reason
+    require(
+        by_ref.keys() == {str(i["ref"]) for i in items},
+        "Missing or unexpected reference",
+    )
+    return [(LABEL[r], r) for r in (by_ref[str(i["ref"])] for i in items)]
 
 
 def review(api, args):
@@ -230,17 +312,30 @@ def review(api, args):
         if "reason" not in {r[1] for r in db.execute("pragma table_info(records)")}:
             db.execute("alter table records add column reason text")
             db.execute("alter table records add column queue text")
-        if args.command == "recheck":
+        if args.command == "related":
+            return dict(snapshot=token, **related(db, args.ref))
+        if args.command in ("recheck", "reopen"):
             require(
                 not db.execute(
                     "select 1 from records where verdict is null or queue is not null limit 1"
                 ).fetchone(),
                 "Finish the current review first",
             )
-            changed = db.execute(
-                "update records set queue=? where verdict=?",
-                (uuid.uuid4().hex, args.label),
-            )
+            if args.command == "reopen":
+                require(args.token == token, "Snapshot mismatch")
+                changed = db.execute(
+                    "update records set queue=? where n=?",
+                    (uuid.uuid4().hex, args.ref - 1),
+                )
+            else:
+                require(
+                    args.limit is None or args.limit > 0, "Expected a positive limit"
+                )
+                changed = db.execute(
+                    "update records set queue=? where n in ("
+                    "select n from records where verdict=? order by random() limit ?)",
+                    (uuid.uuid4().hex, args.label, args.limit or -1),
+                )
             require(changed.rowcount, "No matching records")
         pending = db.execute(
             "select count(*) from records where queue is not null"
@@ -268,7 +363,7 @@ def review(api, args):
                 )
             ),
         )
-        if args.command in ("snapshot", "progress", "recheck"):
+        if args.command in ("snapshot", "progress", "recheck", "reopen"):
             return status
         if args.command in ("plan", "apply"):
             require(reviewed == total and not pending, "Finish the review first")
@@ -281,49 +376,64 @@ def review(api, args):
                     result and result[1] in REASONS["D"],
                     "Recheck candidates before planning",
                 )
-                require(not preview(result[0])["flags"], "Sensitive selection blocked")
-                candidates[key] = json.loads(result[0])
+                require(
+                    not mask(json.loads(result[0])["content"])[1],
+                    "Sensitive selection blocked",
+                )
+                candidate = json.loads(result[0])
+                if result[1] == "duplicate":
+                    require(
+                        db.execute(
+                            "select 1 from records where id=? and verdict='K'",
+                            (candidate.get("duplicate_of"),),
+                        ).fetchone(),
+                        "Missing retained duplicate source",
+                    )
+                else:
+                    candidate.pop("duplicate_of", None)
+                candidates[key] = candidate
             return candidates
         offset = getattr(args, "offset", 0)
         require(offset >= 0, "Invalid offset")
         if args.command == "report":
             status["items"] = [
-                dict(preview(data), verdict=v, reason=reason or "legacy")
-                for data, v, reason in db.execute(
-                    "select data,verdict,reason from records where verdict in ('D','R','S') order by n limit 25 offset ?",
+                dict(preview(data, n, v), verdict=v, reason=reason or "legacy")
+                for n, data, v, reason in db.execute(
+                    "select n,data,verdict,reason from records where verdict in ('D','R','S') order by n limit 25 offset ?",
                     (offset,),
                 )
             ]
             return status
         if args.command == "audit":
             status["items"] = [
-                preview(r[0])
+                preview(*r)
                 for r in db.execute(
-                    "select data from records where n>=? order by n limit 25", (offset,)
+                    "select data,n,verdict from records where n>=? order by n limit 25",
+                    (offset,),
                 )
             ]
             return status
         rows = list(
             db.execute(
-                "select n,data,queue from records where verdict is null or queue is not null order by n limit 25"
+                "select n,data,queue,verdict from records where verdict is null or queue is not null order by n limit 25"
             )
         )
-        items = [preview(data) for _, data, _ in rows]
-        batch = digest([token, [(n, q) for n, _, q in rows], items])
-        if args.command == "save":
-            labels = "".join(args.labels.split())
-            require(
-                rows and args.batch == batch and len(labels) == len(rows),
-                "Invalid labels or stale batch",
-            )
-            reasons = args.reasons.split()
-            require(len(reasons) == len(rows), "Expected one reason per record")
-            for (n, _, _), item, v, reason in zip(rows, items, labels, reasons):
+        items = [preview(data, n, v) for n, data, _, v in rows]
+        batch = digest([token, [(n, q) for n, _, q, _ in rows], items])
+        if args.command in ("save", "decide"):
+            require(rows and args.batch == batch, "Empty or stale batch")
+            choices = decisions(args, items)
+            for item, (v, reason) in zip(items, choices, strict=True):
+                n = item["ref"] - 1
                 require(
                     v in REASONS and reason in REASONS[v],
                     "Invalid reason or label",
                 )
                 require(not item["flags"] or v == "S", "Flagged items require S")
+                require(
+                    item.get("previous") != "S" or v in ("R", "S"),
+                    "Hidden items cannot become K or D",
+                )
                 if reason == "duplicate":
                     require(
                         "duplicate_of" in item
@@ -341,6 +451,28 @@ def review(api, args):
                 "reviewed": reviewed if pending else reviewed + len(rows),
                 "pending": max(0, pending - len(rows)),
             }
+        if args.command == "resume" and args.compact:
+            for item in items:
+                if not item["flags"] and "duplicate_of" in item:
+                    item["duplicate_ref"], item["source_verdict"] = db.execute(
+                        "select n+1,verdict from records where id=?",
+                        (item["duplicate_of"],),
+                    ).fetchone()
+            return {
+                "snapshot": token,
+                "batch": batch,
+                "remaining": pending or total - reviewed,
+                "auto_sensitive": [i["ref"] for i in items if i["flags"]],
+                "items": [
+                    {
+                        k: v
+                        for k, v in i.items()
+                        if k not in ("flags", "id", "duplicate_of")
+                    }
+                    for i in items
+                    if not i["flags"]
+                ],
+            }
         status.update(offset=rows[0][0] if rows else total, batch=batch, items=items)
         return status
 
@@ -354,14 +486,24 @@ def execute():
     apply.add_argument("code")
     apply.add_argument("ids", nargs="+")
     sub.add_parser("sample")
-    for cmd in ("snapshot", "progress", "resume"):
+    sub.add_parser("resume").add_argument("--compact", action="store_true")
+    sub.add_parser("related").add_argument("ref", type=int)
+    reopen = sub.add_parser("reopen")
+    reopen.add_argument("token")
+    reopen.add_argument("ref", type=int)
+    decide = sub.add_parser("decide")
+    decide.add_argument("batch")
+    decide.add_argument("entries", nargs="*")
+    for cmd in ("snapshot", "progress"):
         sub.add_parser(cmd)
     sub.add_parser("report").add_argument("offset", type=int, nargs="?", default=0)
     save = sub.add_parser("save")
     save.add_argument("batch")
     save.add_argument("labels")
     save.add_argument("reasons")
-    sub.add_parser("recheck").add_argument("label", choices=list(REASONS))
+    recheck = sub.add_parser("recheck")
+    recheck.add_argument("label", choices=list(REASONS))
+    recheck.add_argument("--limit", type=int)
     sub.add_parser("cleanup").add_argument("token")
     args = parser.parse_args()
     api = Honcho()
@@ -383,6 +525,16 @@ def execute():
             ),
             "Candidate changed since review",
         )
+
+        if source := candidates[key].get("duplicate_of"):
+            require(
+                source in rows
+                and all(
+                    rows[source].get(k) == rows[key].get(k)
+                    for k in ("content", "observer_id", "session_id", "level")
+                ),
+                "Duplicate source missing or changed",
+            )
 
     ids = sorted(set(args.ids))
     require(
