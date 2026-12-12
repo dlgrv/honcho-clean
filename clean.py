@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import uuid
+from contextlib import closing
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -109,6 +110,65 @@ class Honcho:
             require(data["items"], "Unexpected empty page")
 
 
+REASONS = {
+    "K": {"preference", "constraint", "decision", "fact"},
+    "R": {"uncertain", "conflict", "incomplete", "independent"},
+    "S": {"sensitive"},
+    "D": {
+        "duplicate",
+        "agent-self",
+        "process-event",
+        "learning-snapshot",
+        "superseded",
+        "transient",
+        "broken",
+    },
+}
+HIDE = {
+    "credentials": re.compile(
+        r"(?i)\b(?:access details|login details|credentials?|passwords?|pass\s*phrase|api[ _-]?key|private key|secret|данные доступа|парол\w*|токен\w*|ключ\w* доступа)\b|(?:login|token|secret|key|логин)\s*[:=]|(?<![./\w-])[\w.-]+/[^/\s]+(?!\w)"
+    ),
+    "financial": re.compile(
+        r"(?i)\b(?:owes?|owed|debts?|loans?|borrowed|lent|mortgage|долг\w*|займ\w*|кредит\w*|задолж\w*)\b|[$€₽]\s*\d"
+    ),
+}
+MASK = {
+    "token": re.compile(
+        r"(?i)\bbearer\s+\S+|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|eyJ)[\w.=-]+|\b[A-Za-z0-9_-]{32,}\b"
+    ),
+    "contact": re.compile(r"[\w.+-]+@[\w.-]+|(?<!\w)@[\w-]+"),
+    "address": re.compile(
+        r"(?i)(?:\b(?:[a-f\d]{1,4}:){7}[a-f\d]{1,4}\b|\b(?:\d{1,3}\.){3}\d{1,3}|\blocalhost\b|\b[\w.-]+(?=:\d{2,5}\b)|\[?[a-f\d:]*::[a-f\d:]*\]?)(?::\d+)?"
+    ),
+    "phone": re.compile(r"(?<!\w)\+?\d(?:[ ().-]*\d){8,}(?!\w)"),
+}
+
+
+URL = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://\S+")
+
+
+def mask(text):
+    text, urls = URL.subn("[address]", text)
+    for kind, pattern in HIDE.items():
+        if pattern.search(text):
+            return "[hidden]", [kind]
+    flags = ["address"] if urls else []
+    for kind, pattern in MASK.items():
+        text, count = pattern.subn("[" + kind + "]", text)
+        if count:
+            flags.append(kind)
+    return text, flags
+
+
+def preview(data):
+    row = json.loads(data)
+    content, flags = mask(row["content"])
+    item = {"id": row["id"], "content": content, "flags": flags}
+    if "duplicate_of" in row:
+        item["duplicate_of"] = row["duplicate_of"]
+    return item
+
+
 def review(api, args):
     folder = HOME / "honcho-clean"
     folder.mkdir(mode=0o700, exist_ok=True)
@@ -121,7 +181,7 @@ def review(api, args):
     if args.command != "snapshot":
         require(path.is_file(), "Run snapshot first")
     os.umask(0o077)
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute("pragma secure_delete=on")
         db.execute("begin immediate")
         db.execute("create table if not exists state (token text, pages integer)")
@@ -157,7 +217,7 @@ def review(api, args):
                 else:
                     seen[scope] = row["id"]
                 db.execute(
-                    "insert into records values (?,?,?,NULL)",
+                    "insert into records (n,id,data) values (?,?,?)",
                     (n, row["id"], json.dumps(item)),
                 )
         require(state, "Run snapshot first")
@@ -167,6 +227,24 @@ def review(api, args):
             db.execute("delete from records")
             db.execute("delete from state")
             return {"cleared": token}
+        if "reason" not in {r[1] for r in db.execute("pragma table_info(records)")}:
+            db.execute("alter table records add column reason text")
+            db.execute("alter table records add column queue text")
+        if args.command == "recheck":
+            require(
+                not db.execute(
+                    "select 1 from records where verdict is null or queue is not null limit 1"
+                ).fetchone(),
+                "Finish the current review first",
+            )
+            changed = db.execute(
+                "update records set queue=? where verdict=?",
+                (uuid.uuid4().hex, args.label),
+            )
+            require(changed.rowcount, "No matching records")
+        pending = db.execute(
+            "select count(*) from records where queue is not null"
+        ).fetchone()[0]
         counts = dict(
             db.execute("select verdict,count(*) from records group by verdict")
         )
@@ -181,55 +259,89 @@ def review(api, args):
             "review": counts.get("R", 0),
             "candidates": counts.get("D", 0),
         }
-        if args.command in ("snapshot", "progress"):
+        status.update(
+            pending=pending,
+            sensitive=counts.get("S", 0),
+            reasons=dict(
+                db.execute(
+                    "select coalesce(reason,'legacy'),count(*) from records where verdict is not null group by 1"
+                )
+            ),
+        )
+        if args.command in ("snapshot", "progress", "recheck"):
             return status
         if args.command in ("plan", "apply"):
-            require(reviewed == total, "Finish the audit first")
+            require(reviewed == total and not pending, "Finish the review first")
+            candidates = {}
             for key in args.ids:
-                record = db.execute(
-                    "select data from records where id=? and verdict='D'", (key,)
+                result = db.execute(
+                    "select data,reason from records where id=? and verdict='D'", (key,)
                 ).fetchone()
-                require(record, "Not a reviewed candidate")
-            return {
-                k: json.loads(v)
-                for k, v in db.execute("select id,data from records where verdict='D'")
-            }
-        offset = getattr(args, "offset", None)
-        if offset is None:
-            offset = reviewed
+                require(
+                    result and result[1] in REASONS["D"],
+                    "Recheck candidates before planning",
+                )
+                require(not preview(result[0])["flags"], "Sensitive selection blocked")
+                candidates[key] = json.loads(result[0])
+            return candidates
+        offset = getattr(args, "offset", 0)
         require(offset >= 0, "Invalid offset")
         if args.command == "report":
             status["items"] = [
-                dict(json.loads(data), verdict=v)
-                for data, v in db.execute(
-                    "select data,verdict from records where verdict in ('D','R') order by n limit 25 offset ?",
+                dict(preview(data), verdict=v, reason=reason or "legacy")
+                for data, v, reason in db.execute(
+                    "select data,verdict,reason from records where verdict in ('D','R','S') order by n limit 25 offset ?",
                     (offset,),
                 )
             ]
             return status
-        batch = digest([token, offset])
-        if args.command == "save":
-            require(
-                args.batch == batch
-                and re.fullmatch("[KDR]+", args.labels)
-                and len(args.labels) == min(25, total - reviewed),
-                "Invalid labels or stale batch",
-            )
-            db.executemany(
-                "update records set verdict=? where n=?",
-                [(v, reviewed + i) for i, v in enumerate(args.labels)],
-            )
-            return {"reviewed": reviewed + len(args.labels)}
-        status.update(
-            offset=offset,
-            batch=batch,
-            items=[
-                json.loads(r[0])
+        if args.command == "audit":
+            status["items"] = [
+                preview(r[0])
                 for r in db.execute(
                     "select data from records where n>=? order by n limit 25", (offset,)
                 )
-            ],
+            ]
+            return status
+        rows = list(
+            db.execute(
+                "select n,data,queue from records where verdict is null or queue is not null order by n limit 25"
+            )
         )
+        items = [preview(data) for _, data, _ in rows]
+        batch = digest([token, [(n, q) for n, _, q in rows], items])
+        if args.command == "save":
+            labels = "".join(args.labels.split())
+            require(
+                rows and args.batch == batch and len(labels) == len(rows),
+                "Invalid labels or stale batch",
+            )
+            reasons = args.reasons.split()
+            require(len(reasons) == len(rows), "Expected one reason per record")
+            for (n, _, _), item, v, reason in zip(rows, items, labels, reasons):
+                require(
+                    v in REASONS and reason in REASONS[v],
+                    "Invalid reason or label",
+                )
+                require(not item["flags"] or v == "S", "Flagged items require S")
+                if reason == "duplicate":
+                    require(
+                        "duplicate_of" in item
+                        and db.execute(
+                            "select 1 from records where id=? and verdict='K'",
+                            (item["duplicate_of"],),
+                        ).fetchone(),
+                        "Missing retained duplicate source",
+                    )
+                db.execute(
+                    "update records set verdict=?,reason=?,queue=null where n=?",
+                    (v, reason, n),
+                )
+            return {
+                "reviewed": reviewed if pending else reviewed + len(rows),
+                "pending": max(0, pending - len(rows)),
+            }
+        status.update(offset=rows[0][0] if rows else total, batch=batch, items=items)
         return status
 
 
@@ -248,6 +360,8 @@ def execute():
     save = sub.add_parser("save")
     save.add_argument("batch")
     save.add_argument("labels")
+    save.add_argument("reasons")
+    sub.add_parser("recheck").add_argument("label", choices=list(REASONS))
     sub.add_parser("cleanup").add_argument("token")
     args = parser.parse_args()
     api = Honcho()

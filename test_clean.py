@@ -18,6 +18,41 @@ class Test(unittest.TestCase):
         self.assertIn("user-invocable: true", meta)
         self.assertIn("DELETE <code>", path.read_text())
 
+    def test_mask_values_not_ordinary_technical_text(self):
+        import clean
+
+        self.assertTrue(hasattr(clean, "mask"))
+        text = "Use Python 3.14 in 2026, 'app.py' and /src/main.py"
+        self.assertEqual(clean.mask(text), (text, []))
+        for secret in [
+            "a@example.org",
+            "127.0.0.1:1234",
+            "+1 (555) 123-4567",
+            "https://example.com/path",
+            "localhost:123",
+            "2001:db8:0:1:2:3:4:5",
+            "https://user:pwd@example.com/path",
+            "host.example.org:443",
+            "https://example.org/a/b/c",
+            "Bearer abc123",
+            "sk-test12345678901234567890",
+        ]:
+            with self.subTest(secret=secret):
+                output, flags = clean.mask("Keep dark mode; " + secret)
+                self.assertNotIn(secret, output)
+                self.assertIn("Keep dark mode", output)
+                self.assertTrue(flags)
+        for text in [
+            "access details: name/pass",
+            "пароль: secret value",
+            "login details “name/pass”",
+            "API key = secret",
+            "Alice owes Bob $12",
+            "долг третьего лица",
+            "credentials: a/b",
+        ]:
+            self.assertEqual(clean.mask(text)[0], "[hidden]")
+
     def test_flow(self):
         self.assertTrue(Path("clean.py").exists())
         rows = [
@@ -104,6 +139,7 @@ class Test(unittest.TestCase):
                     return r.stderr
                 return json.loads(r.stdout)
 
+            rows[2]["content"] = "Keep dark mode; a@example.org"
             snap = run("snapshot")
             self.assertEqual(len(requests), 2)
             self.assertIn("cursor=", requests[0])
@@ -112,7 +148,17 @@ class Test(unittest.TestCase):
             batch = run("resume")
             self.assertEqual(batch["items"][1]["duplicate_of"], "x0")
             run("save", batch["batch"], "K", ok=False)
-            run("save", batch["batch"], "KDR" + "K" * 22)
+            self.assertNotIn("a@example.org", str(batch))
+            self.assertNotIn("a@example.org", str(run("audit")))
+            run("save", batch["batch"], "K" * 25, ok=False)
+            run(
+                "save",
+                batch["batch"],
+                "K D S " + "K" * 22,
+                "fact duplicate sensitive " + "fact " * 22,
+            )
+            self.assertEqual(run("progress")["sensitive"], 1)
+            self.assertNotIn("a@example.org", str(run("report")))
             run("save", batch["batch"], "K" * 25, ok=False)
             self.assertEqual(run("resume")["offset"], 25)
             self.assertEqual(run("progress")["reviewed"], 25)
@@ -123,12 +169,38 @@ class Test(unittest.TestCase):
             run("cleanup", snap["snapshot"])
             run("resume", ok=False)
             rows.pop()
+            rows[2]["content"] = "same"
             self.assertEqual(run("sample"), {"sampled": 50, "exact_repeats": 49})
             run("snapshot")
+            run("save", run("resume")["batch"], "K" * 25, ok=False)
             for labels in ["K" * 25, "K" * 25, "D"]:
-                run("save", run("resume")["batch"], labels)
+                run(
+                    "save",
+                    run("resume")["batch"],
+                    labels,
+                    "fact " * 25 if labels.startswith("K") else "duplicate",
+                )
+            # Recreate a completed v0.2 snapshot without reasons or a queue.
+            import sqlite3
+            from contextlib import closing
+
+            with closing(sqlite3.connect(next(cfg.rglob("audit-*.sqlite")))) as db:
+                db.executescript(
+                    "alter table records rename to old; create table records (n integer primary key,id text unique,data text, verdict text); insert into records select n,id,data,verdict from old; drop table old;"
+                )
+            self.assertEqual(run("progress")["reasons"], {"legacy": 51})
             run("plan", "x0", ok=False)
             run("plan", "unknown", ok=False)
+            run("plan", "x50", ok=False)
+            self.assertEqual(run("recheck", "D")["pending"], 1)
+            check = run("resume")
+            self.assertEqual(check["items"][0]["id"], "x50")
+            run("plan", "x50", ok=False)
+            run("save", check["batch"], "D", "fact", ok=False)
+            run("save", check["batch"], "D", "duplicate")
+            self.assertEqual(run("report")["items"][0]["reason"], "duplicate")
+            self.assertEqual(run("progress")["pending"], 0)
+            run("save", check["batch"], "D", "duplicate", ok=False)
             token = run("plan", "x50")["code"]
             self.assertIn("Invalid code", run("apply", "bad", "x50", ok=False))
             rows[-1]["content"] = "changed"

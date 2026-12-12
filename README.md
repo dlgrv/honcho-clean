@@ -43,7 +43,17 @@ The helper reads `~/.honcho/config.json`. Check these fields in your existing co
 
 Use the base URL of your trusted Honcho v3 server. Remote servers require HTTPS. If present, `apiKey` is sent as a bearer token. Set `"apiKey": "${HONCHO_API_KEY}"` to use the environment instead of storing the token in JSON. On macOS, if the variable is absent, the helper checks `launchctl getenv HONCHO_API_KEY`. Never commit your configuration.
 
-## Pause and resume (v0.2.0)
+## What changed in v0.3.0
+
+The helper masks common tokens, contact details and addresses before returning previews. Some credential and financial patterns hide the entire text. Flagged records require **S** (potentially sensitive), separate from **R** (uncertain). Masking is heuristic: false positives and missed secrets are possible. It does not encrypt or rewrite the original snapshot. Do not send previews to an untrusted model.
+
+Each new decision requires one [reason code](SKILL.md#audit). The CLI now expects `save BATCH "LABELS" "REASONS"`, for example `save BATCH "K D S" "preference transient sensitive"` for a three-item batch. Resume an interrupted v0.2 review with a fresh batch token. The first snapshot access adds local columns; existing decisions remain marked `legacy` until reviewed again. Do not switch back to the older helper on a migrated snapshot.
+
+- `/honcho-clean recheck D` revisits only deletion candidates. Legacy candidates cannot be planned or applied without a new reason.
+- `/honcho-clean recheck R` revisits only uncertain records. `K` and `S` are also supported.
+- `progress` shows **pending** separately from reviewed. A recheck freezes group membership and replaces decisions as batches are saved. It is not an undo log. Finish the queue before planning or starting another pass. No Honcho requests are needed to review a saved snapshot.
+
+## Pause and resume
 
 Full reviews require cursor pagination. The helper follows `next_page` once per page, then freezes the results locally. This is not a server-side transaction. New writes do not invalidate saved work; changes during capture may not be reflected. Exact matches within the same observer, session and level are hints, not automatic deletions.
 
