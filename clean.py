@@ -3,11 +3,12 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import uuid
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 HOME = Path.home() / ".honcho"
@@ -79,12 +80,15 @@ class Honcho:
     def rows(self, *, first_page_only=False):
         body = json.dumps({"filters": {"observed_id": self.peer}}).encode()
         result = {}
-        page = 1
+        cursor = ""
+        seen = set()
         while True:
-            data = self.request(f"/list?page={page}&size=50", "POST", body)
-            if page == 1:
-                total = data["total"]
-            require(total == data["total"], "Record count changed during pagination")
+            require(cursor not in seen, "Repeated cursor")
+            seen.add(cursor)
+            data = self.request(
+                f"/list?cursor={quote(cursor, safe='')}&size=50", "POST", body
+            )
+            self.pages = len(seen)
             for row in data["items"]:
                 key = row["id"]
                 require(
@@ -98,12 +102,135 @@ class Honcho:
                 result[key] = row
             if first_page_only:
                 return result
-            if page >= data["pages"]:
-                break
+            require("next_page" in data, "This server must support cursor pagination")
+            cursor = data["next_page"]
+            if not cursor:
+                return result
             require(data["items"], "Unexpected empty page")
-            page += 1
-        require(len(result) == total, "Incomplete result set")
-        return result
+
+
+def review(api, args):
+    folder = HOME / "honcho-clean"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    require(
+        not folder.is_symlink() and not folder.stat().st_mode & 0o077,
+        "Private audit folder required",
+    )
+    path = folder / ("audit-" + digest([api.root, api.peer]) + ".sqlite")
+    require(not path.is_symlink(), "Invalid audit path")
+    if args.command != "snapshot":
+        require(path.is_file(), "Run snapshot first")
+    os.umask(0o077)
+    with sqlite3.connect(path) as db:
+        db.execute("pragma secure_delete=on")
+        db.execute("begin immediate")
+        db.execute("create table if not exists state (token text, pages integer)")
+        db.execute(
+            "create table if not exists records (n integer primary key, id text unique, data text, verdict text)"
+        )
+        state = db.execute("select token,pages from state").fetchone()
+        if args.command == "snapshot" and not state:
+            rows = api.rows()
+            state = (uuid.uuid4().hex, api.pages)
+            db.execute("insert into state values (?,?)", state)
+            seen = {}
+            for n, row in enumerate(
+                sorted(rows.values(), key=lambda r: (r["created_at"], r["id"]))
+            ):
+                scope = tuple(
+                    row.get(k)
+                    for k in ("content", "observer_id", "session_id", "level")
+                )
+                item = {
+                    k: row.get(k)
+                    for k in (
+                        "id",
+                        "content",
+                        "observer_id",
+                        "session_id",
+                        "level",
+                        "created_at",
+                    )
+                }
+                if scope in seen:
+                    item["duplicate_of"] = seen[scope]
+                else:
+                    seen[scope] = row["id"]
+                db.execute(
+                    "insert into records values (?,?,?,NULL)",
+                    (n, row["id"], json.dumps(item)),
+                )
+        require(state, "Run snapshot first")
+        token, pages = state
+        if args.command == "cleanup":
+            require(args.token == token, "Snapshot mismatch")
+            db.execute("delete from records")
+            db.execute("delete from state")
+            return {"cleared": token}
+        counts = dict(
+            db.execute("select verdict,count(*) from records group by verdict")
+        )
+        total = sum(counts.values())
+        reviewed = total - counts.get(None, 0)
+        status = {
+            "snapshot": token,
+            "pages": pages,
+            "total": total,
+            "reviewed": reviewed,
+            "keep": counts.get("K", 0),
+            "review": counts.get("R", 0),
+            "candidates": counts.get("D", 0),
+        }
+        if args.command in ("snapshot", "progress"):
+            return status
+        if args.command in ("plan", "apply"):
+            require(reviewed == total, "Finish the audit first")
+            for key in args.ids:
+                record = db.execute(
+                    "select data from records where id=? and verdict='D'", (key,)
+                ).fetchone()
+                require(record, "Not a reviewed candidate")
+            return {
+                k: json.loads(v)
+                for k, v in db.execute("select id,data from records where verdict='D'")
+            }
+        offset = getattr(args, "offset", None)
+        if offset is None:
+            offset = reviewed
+        require(offset >= 0, "Invalid offset")
+        if args.command == "report":
+            status["items"] = [
+                dict(json.loads(data), verdict=v)
+                for data, v in db.execute(
+                    "select data,verdict from records where verdict in ('D','R') order by n limit 25 offset ?",
+                    (offset,),
+                )
+            ]
+            return status
+        batch = digest([token, offset])
+        if args.command == "save":
+            require(
+                args.batch == batch
+                and re.fullmatch("[KDR]+", args.labels)
+                and len(args.labels) == min(25, total - reviewed),
+                "Invalid labels or stale batch",
+            )
+            db.executemany(
+                "update records set verdict=? where n=?",
+                [(v, reviewed + i) for i, v in enumerate(args.labels)],
+            )
+            return {"reviewed": reviewed + len(args.labels)}
+        status.update(
+            offset=offset,
+            batch=batch,
+            items=[
+                json.loads(r[0])
+                for r in db.execute(
+                    "select data from records where n>=? order by n limit 25", (offset,)
+                )
+            ],
+        )
+        return status
 
 
 def execute():
@@ -115,22 +242,33 @@ def execute():
     apply.add_argument("code")
     apply.add_argument("ids", nargs="+")
     sub.add_parser("sample")
+    for cmd in ("snapshot", "progress", "resume"):
+        sub.add_parser(cmd)
+    sub.add_parser("report").add_argument("offset", type=int, nargs="?", default=0)
+    save = sub.add_parser("save")
+    save.add_argument("batch")
+    save.add_argument("labels")
+    sub.add_parser("cleanup").add_argument("token")
     args = parser.parse_args()
     api = Honcho()
     if args.command == "sample":
         sample = api.rows(first_page_only=True).values()
         distinct = {row["content"] for row in sample}
         return {"sampled": len(sample), "exact_repeats": len(sample) - len(distinct)}
+    candidates = review(api, args)
+    if args.command not in ("plan", "apply"):
+        return candidates
     rows = api.rows()
-    if args.command == "audit":
-        require(args.offset >= 0, "Offset must be nonnegative")
-        ordered = sorted(rows.values(), key=lambda r: (r["created_at"], r["id"]))
-        fields = ("id", "observer_id", "session_id", "level", "created_at", "content")
-        items = [
-            {k: r.get(k) for k in fields}
-            for r in ordered[args.offset : args.offset + 25]
-        ]
-        return {"total": len(rows), "snapshot": digest(rows), "items": items}
+    for key in args.ids:
+        require(
+            key in rows
+            and all(
+                rows[key].get(k) == v
+                for k, v in candidates[key].items()
+                if k != "duplicate_of"
+            ),
+            "Candidate changed since review",
+        )
 
     ids = sorted(set(args.ids))
     require(

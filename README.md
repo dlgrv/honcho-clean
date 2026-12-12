@@ -10,7 +10,7 @@ A manual [DeepSeek Harness](https://github.com/deepseek-ai/DeepSeek-Harness) ski
 {"sampled": 50, "exact_repeats": 0}
 ```
 
-No texts matched exactly on that page. This says nothing about semantic duplicates or the rest of the store. A full review can stop if new conclusions arrive during pagination. For large or active stores, start with the sample.
+No texts matched exactly on that page. This says nothing about semantic duplicates or the rest of the store. For large or active stores, start with the sample.
 
 **For a full read-only review:**
 
@@ -43,6 +43,16 @@ The helper reads `~/.honcho/config.json`. Check these fields in your existing co
 
 Use the base URL of your trusted Honcho v3 server. Remote servers require HTTPS. If present, `apiKey` is sent as a bearer token. Set `"apiKey": "${HONCHO_API_KEY}"` to use the environment instead of storing the token in JSON. On macOS, if the variable is absent, the helper checks `launchctl getenv HONCHO_API_KEY`. Never commit your configuration.
 
+## Pause and resume (v0.2.0)
+
+Full reviews require cursor pagination. The helper follows `next_page` once per page, then freezes the results locally. This is not a server-side transaction. New writes do not invalidate saved work; changes during capture may not be reflected. Exact matches within the same observer, session and level are hints, not automatic deletions.
+
+- `/honcho-clean progress` shows counters without printing memory text.
+- `/honcho-clean resume` continues after the last saved batch of 25. Ask for a limited number of batches to bound a session.
+- `/honcho-clean cleanup` clears the local snapshot and decisions after confirmation. This does not remove exports or change Honcho. A subsequent audit builds a new snapshot.
+
+The unencrypted SQLite database in `~/.honcho/honcho-clean/` (directory mode `0700`, file `0600`) holds conclusion text and labels until cleared. Use a trusted local account. A failed capture must restart; only completed batches on a finished snapshot can be resumed.
+
 ## Review and delete
 
 1. Run `/honcho-clean` in a dedicated chat. The agent shows candidates by ID and explains each recommendation. It replies in your language.
@@ -56,7 +66,7 @@ The helper fetches the selection again and rejects a mismatched code. It exports
 - Memory text enters the audit chat and may reach your model provider or logs. The helper does not call an LLM itself.
 - Human approval is an instruction to the agent. The code checks for changes, not identity or consent. Anyone with shell access and the same credentials can generate a plan and apply it.
 - Exports are unencrypted JSON files under `~/.honcho/honcho-clean/` (mode `0600`). They are not a database backup. There is no automatic undo.
-- The helper filters on `observed_id`, not `observer_id`. It reads all matching conclusions for each batch of 25, so large audits may take time. Other Honcho data is outside the scope of this skill.
+- The helper filters on `observed_id`, not `observer_id`. It reads all matching conclusions once per snapshot. Planning, applying and verifying still use separate live reads. A concurrent change can trigger a verification error even after a successful deletion. Other Honcho data is outside the scope of this skill.
 
 ## Tests
 

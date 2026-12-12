@@ -33,6 +33,8 @@ class Test(unittest.TestCase):
             for i in range(51)
         ]
 
+        requests = []
+
         class API(BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
@@ -44,14 +46,19 @@ class Test(unittest.TestCase):
                     "filters": {"observed_id": "u"}
                 }:
                     return self.send_error(400)
-                page = int(self.path.split("page=")[1].split("&")[0])
+                requests.append(self.path)
+                if "cursor=" in self.path:
+                    page = 2 if "cursor=more%2B" in self.path else 1
+                else:
+                    page = int(self.path.split("page=")[1].split("&")[0])
                 start = (page - 1) * 50
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write(
                     json.dumps(
                         {
-                            "total": len(rows),
+                            "total": None if "cursor=" in self.path else len(rows),
+                            "next_page": "more+" if start + 50 < len(rows) else None,
                             "pages": (len(rows) + 49) // 50,
                             "items": rows[start : start + 50],
                         }
@@ -97,17 +104,40 @@ class Test(unittest.TestCase):
                     return r.stderr
                 return json.loads(r.stdout)
 
+            snap = run("snapshot")
+            self.assertEqual(len(requests), 2)
+            self.assertIn("cursor=", requests[0])
+            self.assertEqual(snap["total"], 51)
+            rows.append(dict(rows[0], id="new"))
+            batch = run("resume")
+            self.assertEqual(batch["items"][1]["duplicate_of"], "x0")
+            run("save", batch["batch"], "K", ok=False)
+            run("save", batch["batch"], "KDR" + "K" * 22)
+            run("save", batch["batch"], "K" * 25, ok=False)
+            self.assertEqual(run("resume")["offset"], 25)
+            self.assertEqual(run("progress")["reviewed"], 25)
             self.assertEqual(run("audit", "50")["items"][0]["id"], "x50")
+            self.assertEqual(len(requests), 2)
+            self.assertEqual(run("report")["items"][0]["id"], "x1")
+            run("plan", "x1", ok=False)
+            run("cleanup", snap["snapshot"])
+            run("resume", ok=False)
+            rows.pop()
             self.assertEqual(run("sample"), {"sampled": 50, "exact_repeats": 49})
+            run("snapshot")
+            for labels in ["K" * 25, "K" * 25, "D"]:
+                run("save", run("resume")["batch"], labels)
+            run("plan", "x0", ok=False)
             run("plan", "unknown", ok=False)
             token = run("plan", "x50")["code"]
             self.assertIn("Invalid code", run("apply", "bad", "x50", ok=False))
             rows[-1]["content"] = "changed"
             run("apply", token, "x50", ok=False)
             rows[-1]["observed_id"] = "other"
-            run("audit", ok=False)
+            run("plan", "x50", ok=False)
             self.assertEqual(len(rows), 51)
             rows[-1]["observed_id"] = "u"
+            rows[-1]["content"] = "same"
             token = run("plan", "x50")["code"]
             self.assertEqual(run("apply", token, "x50")["after"], 50)
             self.assertEqual(len(rows), 50)
