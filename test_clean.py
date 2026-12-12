@@ -38,6 +38,8 @@ class Test(unittest.TestCase):
                 pass
 
             def do_POST(self):
+                if self.headers.get("Authorization") != "Bearer fixture-key":
+                    return self.send_error(401)
                 if json.loads(self.rfile.read(int(self.headers["Content-Length"]))) != {
                     "filters": {"observed_id": "u"}
                 }:
@@ -77,6 +79,7 @@ class Test(unittest.TestCase):
                         "baseUrl": f"http://127.0.0.1:{server.server_port}",
                         "hosts": {"dsh": {"workspace": "w"}},
                         "peerName": "u",
+                        "apiKey": "${HONCHO_API_KEY}",
                     }
                 )
             )
@@ -84,7 +87,7 @@ class Test(unittest.TestCase):
             def run(*args, ok=True):
                 r = subprocess.run(
                     [sys.executable, "clean.py", *args],
-                    env=dict(os.environ, HOME=home),
+                    env=dict(os.environ, HOME=home, HONCHO_API_KEY="fixture-key"),
                     check=False,
                     capture_output=True,
                     text=True,
@@ -95,6 +98,7 @@ class Test(unittest.TestCase):
                 return json.loads(r.stdout)
 
             self.assertEqual(run("audit", "50")["items"][0]["id"], "x50")
+            self.assertEqual(run("sample"), {"sampled": 50, "exact_repeats": 49})
             run("plan", "unknown", ok=False)
             token = run("plan", "x50")["code"]
             self.assertIn("Invalid code", run("apply", "bad", "x50", ok=False))

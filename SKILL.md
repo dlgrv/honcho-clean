@@ -15,6 +15,10 @@ python3 -I "$HOME/.agents/skills/honcho-clean/clean.py"
 
 Pass each ID as a separate argument. Accept only ASCII letters, digits, underscores and hyphens. Never interpolate memory text into a command.
 
+## Read-only sample
+
+For `/honcho-clean sample`, run `sample` once. Report only the number sampled and the exact text repeats in the first API page. Do not generalize to the entire store. Stop without planning or applying changes.
+
 ## Audit
 
 1. Run `audit 0`, then `audit 25`, `audit 50`, and so on until all `total` records have been reviewed. Check `snapshot` across batches. Stop without deleting if the snapshot changes, the output is truncated, records are missing, or a command fails. Report any gaps.

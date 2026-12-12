@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import uuid
 from pathlib import Path
@@ -53,8 +54,19 @@ class Honcho:
             base if base.endswith("/v3") else base + "/v3"
         ) + f"/workspaces/{workspace}/conclusions"
         self.headers = {"Content-Type": "application/json"}
-        if config.get("apiKey"):
-            self.headers["Authorization"] = "Bearer " + config["apiKey"]
+        key = config.get("apiKey")
+        if key == "${HONCHO_API_KEY}":
+            key = os.environ.get("HONCHO_API_KEY")
+            if not key and sys.platform == "darwin":
+                key = subprocess.run(
+                    ["/bin/launchctl", "getenv", "HONCHO_API_KEY"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                ).stdout.strip()
+            require(key, "Set HONCHO_API_KEY before running the helper")
+        if key:
+            self.headers["Authorization"] = "Bearer " + key
         self.http = build_opener(NoRedirect)
 
     def request(self, path, method, body=None):
@@ -64,7 +76,7 @@ class Honcho:
             if method == "POST":
                 return json.load(response)
 
-    def rows(self):
+    def rows(self, *, first_page_only=False):
         body = json.dumps({"filters": {"observed_id": self.peer}}).encode()
         result = {}
         page = 1
@@ -84,6 +96,8 @@ class Honcho:
                     "Duplicate or invalid ID",
                 )
                 result[key] = row
+            if first_page_only:
+                return result
             if page >= data["pages"]:
                 break
             require(data["items"], "Unexpected empty page")
@@ -100,8 +114,13 @@ def execute():
     apply = sub.add_parser("apply")
     apply.add_argument("code")
     apply.add_argument("ids", nargs="+")
+    sub.add_parser("sample")
     args = parser.parse_args()
     api = Honcho()
+    if args.command == "sample":
+        sample = api.rows(first_page_only=True).values()
+        distinct = {row["content"] for row in sample}
+        return {"sampled": len(sample), "exact_repeats": len(sample) - len(distinct)}
     rows = api.rows()
     if args.command == "audit":
         require(args.offset >= 0, "Offset must be nonnegative")

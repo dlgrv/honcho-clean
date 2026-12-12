@@ -1,8 +1,18 @@
 # honcho-clean
 
+[![Tests](https://github.com/dlgrv/honcho-clean/actions/workflows/tests.yml/badge.svg)](https://github.com/dlgrv/honcho-clean/actions/workflows/tests.yml) · [MIT license](LICENSE)
+
 A manual [DeepSeek Harness](https://github.com/deepseek-ai/DeepSeek-Harness) skill for reviewing [Honcho](https://github.com/plastic-labs/honcho) memory. It helps you decide which conclusions to keep, which to delete, and which need a closer look. It does not delete conversations.
 
-**Start with a read-only review:**
+**Start with `/honcho-clean sample`** for a one-page check. The helper counts repeated strings locally and returns only two numbers. Here is the output from a live, read-only run:
+
+```json
+{"sampled": 50, "exact_repeats": 0}
+```
+
+No texts matched exactly on that page. This says nothing about semantic duplicates or the rest of the store. A full review can stop if new conclusions arrive during pagination. For large or active stores, start with the sample.
+
+**For a full read-only review:**
 
 ```text
 /honcho-clean audit only
@@ -31,7 +41,7 @@ The helper reads `~/.honcho/config.json`. Check these fields in your existing co
 }
 ```
 
-Use the base URL of your trusted Honcho v3 server. Remote servers require HTTPS. If present, `apiKey` is sent as a bearer token. Never commit your configuration.
+Use the base URL of your trusted Honcho v3 server. Remote servers require HTTPS. If present, `apiKey` is sent as a bearer token. Set `"apiKey": "${HONCHO_API_KEY}"` to use the environment instead of storing the token in JSON. On macOS, if the variable is absent, the helper checks `launchctl getenv HONCHO_API_KEY`. Never commit your configuration.
 
 ## Review and delete
 
